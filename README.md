@@ -25,7 +25,7 @@ https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/surge/xns-ecs-syn
 
 然后「编辑参数」，把 `api` 填为上面复制的地址。
 
-**该地址含账号凭证，请勿公开分享，也不要提交到任何仓库。**参数只保存在本机 Surge 中。
+**该地址含账号凭证，请勿公开分享，也不要提交到任何仓库。** 参数只保存在本机 Surge 中。
 
 ## 行为
 
