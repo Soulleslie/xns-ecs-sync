@@ -6,14 +6,15 @@
  * 参数（模块 argument）：api=<Global ECS API>&policy=<策略组名>&trigger=<start|cron|panel>
  * 只调用 Global API，不调用 ChinaFetch API。
  * 保护：调用前先经同一策略查出口 IP，出口在中国大陆（节点全挂回落直连等）或查不到时不调用，避免把家庭网段写回去。
+ * IPv4：API 在双栈 CDN 上，双栈节点按域名访问时可能走 IPv6，API 会写入 IPv6 并导致 xns 海外解析 500。
+ *   模块用 [Host] 把 ecs-api.xns.one 映射到 CDN 的 IPv4，并开启 use-local-host-item-for-proxy，
+ *   Surge 把 IPv4 地址而不是域名交给节点，节点只能走 IPv4。脚本本身不需要额外处理。
  * API 只支持 GET，3 分钟内只能更新一次，返回 {"ok":true,"updated":true|false,"msg":"...","ip":"x.x.x.0"}。
  */
 
 var STORE_KEY = "xns_ecs_follow_state";
 var API_PATTERN = /^https:\/\/ecs-api\.xns\.one\/[A-Za-z0-9_-]+\/global\/update$/;
-// 用域名访问（双栈），让节点按自己的 IPv4/IPv6 偏好出站，和随后请求 API 时的出口保持一致。
-// 节点优先 IPv6 时 API 会写入 IPv6 地址，xns 会因此对海外域名返回 500，必须跳过。
-var TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
+var TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"; // IPv4 地址，查出口地区
 var TIMEOUT = 15; // 秒
 var NOTIFY_GAP_MS = 60 * 60 * 1000; // 同类通知至少间隔 1 小时
 
@@ -79,7 +80,6 @@ async function exitInfo(policy) {
   var ip = (/^ip=(.+)$/m.exec(r.body) || [])[1];
   var loc = (/^loc=(.+)$/m.exec(r.body) || [])[1];
   ip = (ip || "").trim();
-  if (ip.indexOf(":") >= 0) return { error: "节点经 IPv6 出站（" + ip.split(":").slice(0, 2).join(":") + ":…），API 会写入 IPv6 导致 xns 海外解析失败，已跳过。请让节点优先 IPv4 出站" , v6: true };
   if (!net24(ip)) return { error: "出口不是 IPv4：" + (ip || "无") };
   return { ip: ip, loc: (loc || "").trim() };
 }
@@ -137,20 +137,22 @@ async function main() {
   if (ex.error) {
     delete state.exit;
     delete state.loc;
-    result = { kind: ex.v6 ? "mismatch" : "skipped", msg: ex.error };
+    result = { kind: "skipped", msg: ex.error };
   } else {
     state.exit = net24(ex.ip) + "/24";
     state.loc = ex.loc;
     if (!ex.loc || ex.loc === "CN") {
       // 出口在中国大陆：节点不可用回落直连，或策略组选了直连。不能调用，否则会写入家庭网段
       result = { kind: "skipped", msg: "出口在中国大陆或地区未知（" + (ex.loc || "?") + "），未调用 API" };
-    } else if (dry) {
-      result = { kind: "skipped", msg: "试运行：出口检查通过，未调用 API" };
     } else {
-      result = await callApi(api, policy);
-      if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && String(result.ip).indexOf(":") >= 0) {
-        result = { kind: "mismatch", ip: result.ip, msg: "API 写入了 IPv6 地址，xns 海外解析会失败，请立即在 xns 后台改回 IPv4 网段" };
-      } else if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && result.ip !== net24(ex.ip)) {
+      if (dry) {
+        result = { kind: "skipped", msg: "试运行：出口 " + net24(ex.ip) + "，未调用 API" };
+      } else {
+        result = await callApi(api, policy);
+      }
+    }
+    if (result.kind === "updated" || result.kind === "unchanged" || result.kind === "limited" || result.kind === "failed") {
+      if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && result.ip !== net24(ex.ip)) {
         // API 看到的出口和查询到的不一致（例如 API 走了 IPv6 或不同链路）
         result = { kind: "mismatch", ip: result.ip, msg: "API 写入 " + result.ip + "，节点出口为 " + net24(ex.ip) };
       }
