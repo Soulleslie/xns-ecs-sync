@@ -8,13 +8,20 @@
  * 保护：调用前先经同一策略查出口 IP，出口在中国大陆（节点全挂回落直连等）或查不到时不调用，避免把家庭网段写回去。
  * IPv4：API 在双栈 CDN 上，双栈节点按域名访问时可能走 IPv6，API 会写入 IPv6 并导致 xns 海外解析 500。
  *   模块用 [Host] 把 ecs-api.xns.one 映射到 CDN 的 IPv4，并开启 use-local-host-item-for-proxy，
- *   Surge 把 IPv4 地址而不是域名交给节点，节点只能走 IPv4。脚本本身不需要额外处理。
+ *   Surge 把 IPv4 地址而不是域名交给节点，节点只能走 IPv4。
+ *   [Host] 只能写固定 IP，脚本改不了。访问 API 失败时，脚本经同一策略用 DoH 查出 API 当前的 IPv4，
+ *   写进通知和面板，方便把模块参数 api_ipv4 换成新地址。
  * API 只支持 GET，3 分钟内只能更新一次，返回 {"ok":true,"updated":true|false,"msg":"...","ip":"x.x.x.0"}。
  */
 
 var STORE_KEY = "xns_ecs_follow_state";
 var API_PATTERN = /^https:\/\/ecs-api\.xns\.one\/[A-Za-z0-9_-]+\/global\/update$/;
 var TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"; // IPv4 地址，查出口地区
+var API_HOST = "ecs-api.xns.one";
+var DOH_URLS = [ // 用 IP 访问的 JSON DoH，不依赖本地解析和 [Host] 映射
+  "https://1.1.1.1/dns-query?name=" + API_HOST + "&type=A",
+  "https://8.8.8.8/resolve?name=" + API_HOST + "&type=A"
+];
 var TIMEOUT = 15; // 秒
 var NOTIFY_GAP_MS = 60 * 60 * 1000; // 同类通知至少间隔 1 小时
 
@@ -61,10 +68,12 @@ function notifyOnce(state, key, subtitle, body) {
   $notification.post("xns ECS 跟随节点", subtitle, body || "");
 }
 
-function get(url, policy) {
+function get(url, policy, headers) {
   return new Promise(function (resolve) {
+    var h = { "Cache-Control": "no-cache" };
+    for (var k in (headers || {})) h[k] = headers[k];
     $httpClient.get(
-      { url: url, policy: policy, timeout: TIMEOUT, headers: { "Cache-Control": "no-cache" } },
+      { url: url, policy: policy, timeout: TIMEOUT, headers: h },
       function (error, response, body) {
         if (error) return resolve({ error: String((error && (error.message || error.error)) || error || "请求失败") });
         resolve({ status: response && (response.status || response.statusCode), body: body || "" });
@@ -84,12 +93,41 @@ async function exitInfo(policy) {
   return { ip: ip, loc: (loc || "").trim() };
 }
 
+// 经指定策略查询 API 域名当前的 IPv4 地址（A 记录）
+async function lookupApiIpv4(policy) {
+  for (var i = 0; i < DOH_URLS.length; i++) {
+    var r = await get(DOH_URLS[i], policy, { Accept: "application/dns-json" });
+    if (r.error || r.status !== 200) continue;
+    try {
+      var ips = (JSON.parse(r.body).Answer || [])
+        .filter(function (a) { return a.type === 1 && net24(a.data); })
+        .map(function (a) { return a.data; });
+      if (ips.length) return ips;
+    } catch (e) {}
+  }
+  return [];
+}
+
+// API 请求失败时附上建议：映射的 IPv4 可能已失效
+async function addIpv4Hint(result, policy, configured) {
+  var ips = await lookupApiIpv4(policy);
+  if (!ips.length) {
+    result.msg += "；也查不到 " + API_HOST + " 当前的 IPv4";
+  } else if (configured && ips.indexOf(configured) >= 0) {
+    result.msg += "；api_ipv4（" + configured + "）仍是当前地址，可能是网络或 API 暂时故障";
+  } else {
+    result.hint = ips[0];
+    result.msg += "；api_ipv4（" + (configured || "未设置") + "）可能已失效，请改为 " + ips[0];
+  }
+  return result;
+}
+
 async function callApi(api, policy) {
   var r = await get(api, policy);
-  if (r.error) return { kind: "failed", msg: r.error };
+  if (r.error) return { kind: "failed", net: true, msg: r.error };
   var j = null;
   try { j = JSON.parse(r.body); } catch (e) {}
-  if (r.status !== 200 || !j) return { kind: "failed", msg: "HTTP " + r.status + "：" + r.body.replace(/\s+/g, " ").slice(0, 60) };
+  if (r.status !== 200 || !j) return { kind: "failed", net: true, msg: "HTTP " + r.status + "：" + r.body.replace(/\s+/g, " ").slice(0, 60) };
   var msg = String(j.msg || "");
   if (j.ok && j.updated) return { kind: "updated", ip: j.ip, msg: msg };
   if (j.ok) return { kind: "unchanged", ip: j.ip, msg: msg };
@@ -117,6 +155,7 @@ async function main() {
   var args = readArgs();
   var api = args.api || "";
   var policy = args.policy || "Proxy";
+  var apiIpv4 = args.api_ipv4 || "";
   var trigger = isPanel ? "panel" : (args.trigger || "cron");
   var dry = args.dry === "1";
   var state = loadState();
@@ -149,6 +188,8 @@ async function main() {
         result = { kind: "skipped", msg: "试运行：出口 " + net24(ex.ip) + "，未调用 API" };
       } else {
         result = await callApi(api, policy);
+        // 只在连不上或返回的不是 API 响应时提示（API 自己返回的错误与地址无关）
+        if (result.kind === "failed" && result.net) result = await addIpv4Hint(result, policy, apiIpv4);
       }
     }
     if (result.kind === "updated" || result.kind === "unchanged" || result.kind === "limited" || result.kind === "failed") {
