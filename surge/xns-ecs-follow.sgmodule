@@ -1,8 +1,16 @@
 #!name=xns ECS 跟随节点
 #!desc=经代理策略组请求 NovaXNS 的 Global ECS API，让海外域名使用的 ECS 默认覆盖地址跟随当前主力节点出口。出口在中国大陆时自动跳过，不会写入家庭网段。需在 xns 后台开启「ECS 地址更新 API」，覆盖模式为「只覆盖非中国大陆列表域名」。
 #!category=xns
-#!arguments=api:"",policy:Proxy,interval_minutes:10
-#!arguments-desc=api 填 NovaXNS 控制台「实验性功能 → ECS 默认地址更新 API」里的 Global ECS API 地址（https://ecs-api.xns.one/<你的ID>/global/update）。不要填 ChinaFetch API。该地址含账号凭证，请勿分享。\npolicy 为请求所走的策略组，默认 Proxy。\ninterval_minutes 为定时同步间隔分钟数，可选 5、10、15、20、30，默认 10。
+#!arguments=api:"",policy:Proxy,interval_minutes:10,api_ipv4:156.146.56.170
+#!arguments-desc=api 填 NovaXNS 控制台「实验性功能 → ECS 默认地址更新 API」里的 Global ECS API 地址（https://ecs-api.xns.one/<你的ID>/global/update）。不要填 ChinaFetch API。该地址含账号凭证，请勿分享。\npolicy 为请求所走的策略组，默认 Proxy。\ninterval_minutes 为定时同步间隔分钟数，可选 5、10、15、20、30，默认 10。\napi_ipv4 为 ecs-api.xns.one 所在 CDN 的任一 IPv4 地址，用于强制节点经 IPv4 访问 API（双栈节点否则会写入 IPv6）。一般不用改，失效时换成该域名当前的 A 记录。
+
+[General]
+# 让 Surge 把下方 [Host] 映射的 IPv4 交给节点，而不是交出域名由节点自己解析（双栈节点会优先 IPv6）。
+# 只影响 [Host] 里映射到固定 IP 的域名；映射到 server: 的条目不受影响。
+use-local-host-item-for-proxy = true
+
+[Host]
+ecs-api.xns.one = {{{api_ipv4}}}
 
 [Script]
 # Surge 启动后同步一次
