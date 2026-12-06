@@ -5,23 +5,17 @@
  *
  * 参数（模块 argument）：api=<Global ECS API>&policy=<策略组名>&trigger=<start|cron|panel>
  * 只调用 Global API，不调用 ChinaFetch API。
- * 保护：调用前先经同一策略查出口 IP，出口在中国大陆（节点全挂回落直连等）或查不到时不调用，避免把家庭网段写回去。
- * IPv4：API 在双栈 CDN 上，双栈节点按域名访问时可能走 IPv6，API 会写入 IPv6 并导致 xns 海外解析 500。
- *   模块用 [Host] 把 ecs-api.xns.one 映射到 CDN 的 IPv4，并开启 use-local-host-item-for-proxy，
- *   Surge 把 IPv4 地址而不是域名交给节点，节点只能走 IPv4。
- *   [Host] 只能写固定 IP，脚本改不了。访问 API 失败时，脚本经同一策略用 DoH 查出 API 当前的 IPv4，
- *   写进通知和面板，方便把模块参数 api_ipv4 换成新地址。
+ * 保护：调用前先经同一策略访问双栈的 Cloudflare trace，查出口 IP 和地区。以下情况不调用 API：
+ *   出口在中国大陆（节点全挂回落直连等）或查不到，避免把家庭网段写回去；
+ *   出口是 IPv6：API 也在双栈 CDN 上，节点同样会用 IPv6 访问，写入 IPv6 会导致 xns 海外解析 500。
+ *   节点服务器需设为 IPv4 优先（Xray UseIPv4v6 / UseIP+happyEyeballs，sing-box prefer_ipv4）。
  * API 只支持 GET，3 分钟内只能更新一次，返回 {"ok":true,"updated":true|false,"msg":"...","ip":"x.x.x.0"}。
  */
 
 var STORE_KEY = "xns_ecs_follow_state";
 var API_PATTERN = /^https:\/\/ecs-api\.xns\.one\/[A-Za-z0-9_-]+\/global\/update$/;
-var TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"; // IPv4 地址，查出口地区
-var API_HOST = "ecs-api.xns.one";
-var DOH_URLS = [ // 用 IP 访问的 JSON DoH，不依赖本地解析和 [Host] 映射
-  "https://1.1.1.1/dns-query?name=" + API_HOST + "&type=A",
-  "https://8.8.8.8/resolve?name=" + API_HOST + "&type=A"
-];
+// 双栈域名：节点访问它和访问 API 时选的 IP 版本一致，可据此判断 API 会看到 IPv4 还是 IPv6
+var TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
 var TIMEOUT = 15; // 秒
 var NOTIFY_GAP_MS = 60 * 60 * 1000; // 同类通知至少间隔 1 小时
 
@@ -82,52 +76,25 @@ function get(url, policy, headers) {
   });
 }
 
-// 经指定策略查出口 IPv4 和所在地区
+// 经指定策略查出口 IP 和所在地区（出口为 IPv6 时返回 v6，由调用方跳过）
 async function exitInfo(policy) {
   var r = await get(TRACE_URL, policy);
   if (r.error) return { error: "查询出口失败：" + r.error };
   var ip = (/^ip=(.+)$/m.exec(r.body) || [])[1];
   var loc = (/^loc=(.+)$/m.exec(r.body) || [])[1];
   ip = (ip || "").trim();
-  if (!net24(ip)) return { error: "出口不是 IPv4：" + (ip || "无") };
-  return { ip: ip, loc: (loc || "").trim() };
-}
-
-// 经指定策略查询 API 域名当前的 IPv4 地址（A 记录）
-async function lookupApiIpv4(policy) {
-  for (var i = 0; i < DOH_URLS.length; i++) {
-    var r = await get(DOH_URLS[i], policy, { Accept: "application/dns-json" });
-    if (r.error || r.status !== 200) continue;
-    try {
-      var ips = (JSON.parse(r.body).Answer || [])
-        .filter(function (a) { return a.type === 1 && net24(a.data); })
-        .map(function (a) { return a.data; });
-      if (ips.length) return ips;
-    } catch (e) {}
-  }
-  return [];
-}
-
-// API 请求失败时附上建议：映射的 IPv4 可能已失效
-async function addIpv4Hint(result, policy, configured) {
-  var ips = await lookupApiIpv4(policy);
-  if (!ips.length) {
-    result.msg += "；也查不到 " + API_HOST + " 当前的 IPv4";
-  } else if (configured && ips.indexOf(configured) >= 0) {
-    result.msg += "；api_ipv4（" + configured + "）仍是当前地址，可能是网络或 API 暂时故障";
-  } else {
-    result.hint = ips[0];
-    result.msg += "；api_ipv4（" + (configured || "未设置") + "）可能已失效，请改为 " + ips[0];
-  }
-  return result;
+  loc = (loc || "").trim();
+  if (ip.indexOf(":") >= 0) return { v6: true, ip: ip, loc: loc };
+  if (!net24(ip)) return { error: "查不到出口 IP：" + (ip || "无") };
+  return { ip: ip, loc: loc };
 }
 
 async function callApi(api, policy) {
   var r = await get(api, policy);
-  if (r.error) return { kind: "failed", net: true, msg: r.error };
+  if (r.error) return { kind: "failed", msg: r.error };
   var j = null;
   try { j = JSON.parse(r.body); } catch (e) {}
-  if (r.status !== 200 || !j) return { kind: "failed", net: true, msg: "HTTP " + r.status + "：" + r.body.replace(/\s+/g, " ").slice(0, 60) };
+  if (r.status !== 200 || !j) return { kind: "failed", msg: "HTTP " + r.status + "：" + r.body.replace(/\s+/g, " ").slice(0, 60) };
   var msg = String(j.msg || "");
   if (j.ok && j.updated) return { kind: "updated", ip: j.ip, msg: msg };
   if (j.ok) return { kind: "unchanged", ip: j.ip, msg: msg };
@@ -147,7 +114,7 @@ function panel(state, note) {
   if (state.lastKind) lines.push("上次：" + (STATUS[state.lastKind] || state.lastKind) + " · " + fmtTime(state.lastTime));
   if (state.lastKind && state.lastKind !== "updated" && state.lastKind !== "unchanged" && state.lastMsg) lines.push(state.lastMsg);
   if (note) lines.push(note);
-  var bad = state.lastKind === "failed" || state.lastKind === "mismatch";
+  var bad = state.lastKind === "failed" || state.lastKind === "mismatch" || /IPv6/.test(state.lastMsg || "") && state.lastKind === "skipped";
   return { title: "xns ECS 跟随节点 " + (bad ? "❌" : "✅"), content: lines.join("\n") };
 }
 
@@ -155,7 +122,6 @@ async function main() {
   var args = readArgs();
   var api = args.api || "";
   var policy = args.policy || "Proxy";
-  var apiIpv4 = args.api_ipv4 || "";
   var trigger = isPanel ? "panel" : (args.trigger || "cron");
   var dry = args.dry === "1";
   var state = loadState();
@@ -177,6 +143,11 @@ async function main() {
     delete state.exit;
     delete state.loc;
     result = { kind: "skipped", msg: ex.error };
+  } else if (ex.v6) {
+    // 节点访问双栈网站优先走 IPv6：调用 API 会写入 IPv6，导致 xns 海外解析失败
+    state.exit = ex.ip.split(":").slice(0, 3).join(":") + "::/48";
+    state.loc = ex.loc;
+    result = { kind: "skipped", v6: true, msg: "节点出口是 IPv6，未调用 API。请把节点服务器设为 IPv4 优先" };
   } else {
     state.exit = net24(ex.ip) + "/24";
     state.loc = ex.loc;
@@ -188,13 +159,11 @@ async function main() {
         result = { kind: "skipped", msg: "试运行：出口 " + net24(ex.ip) + "，未调用 API" };
       } else {
         result = await callApi(api, policy);
-        // 只在连不上或返回的不是 API 响应时提示（API 自己返回的错误与地址无关）
-        if (result.kind === "failed" && result.net) result = await addIpv4Hint(result, policy, apiIpv4);
       }
     }
     if (result.kind === "updated" || result.kind === "unchanged" || result.kind === "limited" || result.kind === "failed") {
       if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && result.ip !== net24(ex.ip)) {
-        // API 看到的出口和查询到的不一致（例如 API 走了 IPv6 或不同链路）
+        // API 看到的出口和查询到的不一致（例如访问 API 时走了 IPv6 或不同链路）
         result = { kind: "mismatch", ip: result.ip, msg: "API 写入 " + result.ip + "，节点出口为 " + net24(ex.ip) };
       }
     }
@@ -214,7 +183,7 @@ async function main() {
       notifyOnce(state, "overwritten", "ECS 曾被改写，已恢复为 " + result.ip + "/24", "请检查其他设备上是否还有旧的直连同步任务");
     } else if (result.kind === "updated") {
       notifyOnce(state, "updated_" + result.ip, "ECS 已跟随节点更新为 " + result.ip + "/24", "出口地区：" + state.loc);
-    } else if (result.kind === "failed" || result.kind === "mismatch") {
+    } else if (result.kind === "failed" || result.kind === "mismatch" || result.v6) {
       notifyOnce(state, result.kind, STATUS[result.kind], result.msg);
     }
   }
