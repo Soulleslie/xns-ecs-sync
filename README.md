@@ -22,6 +22,7 @@ https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/surge/xns-ecs-fol
 | `api` | xns 控制台「实验性功能 → ECS 默认地址更新 API」里的 **Global ECS API**（`https://ecs-api.xns.one/<ID>/global/update`）。不要填 ChinaFetch API。地址含账号凭证，勿公开。 |
 | `policy` | 请求所走的策略组，默认 `Proxy`。 |
 | `interval_minutes` | 定时同步间隔，可选 5、10、15、20、30，默认 10。 |
+| `api_ipv4` | `ecs-api.xns.one` 所在 CDN 的任一 IPv4 地址，默认 `156.146.56.170`。失效时换成该域名当前的 A 记录。 |
 
 xns 后台需要：覆盖模式选「只覆盖非中国大陆列表域名」，并开启「启用 ECS 地址更新 API」。
 
@@ -34,6 +35,15 @@ xns 后台需要：覆盖模式选「只覆盖非中国大陆列表域名」，�
 5. 面板显示当前 ECS 网段、节点出口和上次结果，点击刷新立即同步。
 
 只调用 Global API，不调用 ChinaFetch API。
+
+### 双栈节点
+
+API 在双栈 CDN 上。经代理访问时 Surge 默认只把域名交给节点，双栈节点会优先用 IPv6 连接，API 就会写入 IPv6 地址，xns 随后对海外域名返回 HTTP 500。模块因此：
+
+- 在 `[Host]` 把 `ecs-api.xns.one` 映射到 `api_ipv4`；
+- 开启 `[General] use-local-host-item-for-proxy = true`，让 Surge 把这个 IPv4 交给节点。
+
+该选项只影响 `[Host]` 中映射到固定 IP 的域名，映射到 `server:` 的条目不受影响。
 
 ## 注意
 
