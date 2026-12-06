@@ -11,7 +11,9 @@
 
 var STORE_KEY = "xns_ecs_follow_state";
 var API_PATTERN = /^https:\/\/ecs-api\.xns\.one\/[A-Za-z0-9_-]+\/global\/update$/;
-var TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"; // 用 IPv4 地址访问，确保拿到 IPv4 出口
+// 用域名访问（双栈），让节点按自己的 IPv4/IPv6 偏好出站，和随后请求 API 时的出口保持一致。
+// 节点优先 IPv6 时 API 会写入 IPv6 地址，xns 会因此对海外域名返回 500，必须跳过。
+var TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
 var TIMEOUT = 15; // 秒
 var NOTIFY_GAP_MS = 60 * 60 * 1000; // 同类通知至少间隔 1 小时
 
@@ -76,8 +78,10 @@ async function exitInfo(policy) {
   if (r.error) return { error: "查询出口失败：" + r.error };
   var ip = (/^ip=(.+)$/m.exec(r.body) || [])[1];
   var loc = (/^loc=(.+)$/m.exec(r.body) || [])[1];
+  ip = (ip || "").trim();
+  if (ip.indexOf(":") >= 0) return { error: "节点经 IPv6 出站（" + ip.split(":").slice(0, 2).join(":") + ":…），API 会写入 IPv6 导致 xns 海外解析失败，已跳过。请让节点优先 IPv4 出站" , v6: true };
   if (!net24(ip)) return { error: "出口不是 IPv4：" + (ip || "无") };
-  return { ip: ip.trim(), loc: (loc || "").trim() };
+  return { ip: ip, loc: (loc || "").trim() };
 }
 
 async function callApi(api, policy) {
@@ -133,7 +137,7 @@ async function main() {
   if (ex.error) {
     delete state.exit;
     delete state.loc;
-    result = { kind: "skipped", msg: ex.error };
+    result = { kind: ex.v6 ? "mismatch" : "skipped", msg: ex.error };
   } else {
     state.exit = net24(ex.ip) + "/24";
     state.loc = ex.loc;
@@ -144,7 +148,9 @@ async function main() {
       result = { kind: "skipped", msg: "试运行：出口检查通过，未调用 API" };
     } else {
       result = await callApi(api, policy);
-      if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && result.ip !== net24(ex.ip)) {
+      if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && String(result.ip).indexOf(":") >= 0) {
+        result = { kind: "mismatch", ip: result.ip, msg: "API 写入了 IPv6 地址，xns 海外解析会失败，请立即在 xns 后台改回 IPv4 网段" };
+      } else if ((result.kind === "updated" || result.kind === "unchanged") && result.ip && result.ip !== net24(ex.ip)) {
         // API 看到的出口和查询到的不一致（例如 API 走了 IPv6 或不同链路）
         result = { kind: "mismatch", ip: result.ip, msg: "API 写入 " + result.ip + "，节点出口为 " + net24(ex.ip) };
       }
