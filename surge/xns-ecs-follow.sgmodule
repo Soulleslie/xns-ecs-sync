@@ -1,0 +1,16 @@
+#!name=xns ECS 跟随节点
+#!desc=经代理策略组请求 NovaXNS 的 Global ECS API，让海外域名使用的 ECS 默认覆盖地址跟随当前主力节点出口。出口在中国大陆时自动跳过，不会写入家庭网段。需在 xns 后台开启「ECS 地址更新 API」，覆盖模式为「只覆盖非中国大陆列表域名」。
+#!category=xns
+#!arguments=api:"",policy:Proxy,interval_minutes:10
+#!arguments-desc=api 填 NovaXNS 控制台「实验性功能 → ECS 默认地址更新 API」里的 Global ECS API 地址（https://ecs-api.xns.one/<你的ID>/global/update）。不要填 ChinaFetch API。该地址含账号凭证，请勿分享。\npolicy 为请求所走的策略组，默认 Proxy。\ninterval_minutes 为定时同步间隔分钟数，可选 5、10、15、20、30，默认 10。
+
+[Script]
+# Surge 启动后同步一次
+xns-ecs-follow-start = type=event,event-name=engine-started,script-path=https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/scripts/xns-ecs-follow.js,timeout=60,argument="api={{{api}}}&policy={{{policy}}}&trigger=start"
+# 定时同步：切换节点不会触发事件，靠定时检测出口变化（同时把被其他设备改写的值恢复回来）
+xns-ecs-follow-cron = type=cron,cronexp="*/{{{interval_minutes}}} * * * *",script-path=https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/scripts/xns-ecs-follow.js,timeout=60,argument="api={{{api}}}&policy={{{policy}}}&trigger=cron"
+# 面板：自动刷新只显示上次结果，点击刷新立即同步
+xns-ecs-follow-panel = type=generic,script-path=https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/scripts/xns-ecs-follow.js,timeout=60,argument="api={{{api}}}&policy={{{policy}}}&trigger=panel"
+
+[Panel]
+xns-ecs-follow = script-name=xns-ecs-follow-panel,title=xns ECS 跟随节点,content=点击刷新立即同步,update-interval=600
