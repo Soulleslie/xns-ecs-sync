@@ -1,61 +1,43 @@
-# xns-ecs-sync
+# xns ECS 跟随节点
 
-NovaXNS 的 ECS 默认地址自动同步 Surge 模块（模块名「xns ECS 自动同步」）。
+Surge 模块：经代理策略组请求 [NovaXNS](https://xns.one) 的 Global ECS API，让「ECS 默认覆盖地址」跟随当前主力节点的出口网段。
 
-## 用途
+配合 xns 覆盖模式「只覆盖非中国大陆列表域名」使用：
 
-在 Surge 里用 NovaXNS 做 DoH、并让 DoH 查询走代理时，NovaXNS 看到的是代理节点的 IP。在控制台把「覆盖 EDNS Client Subnet (ECS) 模式」设为「只覆盖中国大陆列表域名」并填写本地网段，可以让大陆域名按本地运营商调度 CDN。
-
-本模块**直连**请求 NovaXNS 的「ECS 默认地址更新 API」，让这个网段自动跟随当前网络（家里宽带、手机流量、出差），DoH 查询本身仍可走代理。
-
-## 前提
-
-1. NovaXNS 控制台 → 实验性功能：
-   - 「覆盖 EDNS Client Subnet (ECS) 模式」选非「不覆盖」的模式，例如「只覆盖中国大陆列表域名」；
-   - 打开「启用 ECS 地址更新 API」，复制显示的 Global ECS API 地址。
-2. Surge iOS 5.22.0+ / Mac 6.9.0+（`engine-started` 事件；更早的版本不会在启动时同步，其他触发不受影响）。
+- 中国大陆列表内的域名：不覆盖，由主动 ECS 使用本机真实出口（DoH 需直连 xns）。
+- 列表外的海外域名：使用默认覆盖地址，即节点出口网段，不暴露家庭网段。
 
 ## 安装
 
-在 Surge 中「模块 → 从 URL 安装模块」，填入：
+Surge →「模块」→「从 URL 安装模块」：
 
 ```
-https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/surge/xns-ecs-sync.sgmodule
+https://raw.githubusercontent.com/Soulleslie/xns-ecs-sync/main/surge/xns-ecs-follow.sgmodule
 ```
 
-然后「编辑参数」：
+安装后编辑参数：
 
 | 参数 | 说明 |
 |---|---|
-| `api` | 上面复制的 Global ECS API 地址 |
-| `interval_minutes` | 定时兜底同步的间隔分钟数，默认 `30`。只填数字，可选 `5`、`10`、`15`、`20`、`30`、`60` |
+| `api` | xns 控制台「实验性功能 → ECS 默认地址更新 API」里的 **Global ECS API**（`https://ecs-api.xns.one/<ID>/global/update`）。不要填 ChinaFetch API。地址含账号凭证，勿公开。 |
+| `policy` | 请求所走的策略组，默认 `Proxy`。 |
+| `interval_minutes` | 定时同步间隔，可选 5、10、15、20、30，默认 10。 |
 
-**`api` 地址含账号凭证，请勿公开分享，也不要提交到任何仓库。** 参数只保存在本机 Surge 中。
+xns 后台需要：覆盖模式选「只覆盖非中国大陆列表域名」，并开启「启用 ECS 地址更新 API」。
 
-## 触发方式
+## 工作方式
 
-| 触发 | 动作 |
-|---|---|
-| Surge 启动完成 | 等待 2 秒后同步 |
-| 网络切换 | 等待 3 秒后同步 |
-| 定时（`interval_minutes`） | 同步一次，覆盖宽带重拨换 IP 但没有触发网络切换的情况 |
-| 面板自动刷新（10 分钟） | 只显示上次结果，不发请求 |
-| 面板手动点击刷新 | 立即同步 |
+1. Surge 启动时和每隔 `interval_minutes` 分钟，经 `policy` 访问 `https://1.1.1.1/cdn-cgi/trace` 查询出口 IPv4 和地区。
+2. 出口在中国大陆、地区未知、查询失败或不是 IPv4 时跳过，不调用 API，避免节点失效回落直连时写入家庭网段。
+3. 检查通过后经同一策略调用 Global ECS API。API 写入的网段与出口不一致时提示。
+4. 本机上次写入的网段被其他设备改写时，下次运行自动恢复并提醒。
+5. 面板显示当前 ECS 网段、节点出口和上次结果，点击刷新立即同步。
 
-## 行为细节
-
-- 请求指定 `DIRECT` 策略，模块另加 `DOMAIN,ecs-api.xns.one,DIRECT` 兜底。
-- API 只支持 GET，3 分钟内只能更新一次。被限流时，等限流结束再试一次；已有实例在等待时，新的触发直接跳过，由等待中的实例用当时的网络完成同步。
-- 网络错误、超时、HTTP 429 / 5xx、返回内容不是 JSON 时自动重试，最多 3 次（含首次）。
-- 无网络时跳过。
-- 通知：ECS 地址被更新时通知；同步失败只在第一次失败时通知，连续失败不重复打扰；地址没变或被限流时不通知。
-- 面板显示当前 ECS 网段、上次同步结果和时间、当前网络（蜂窝网络带 📶 标记）、上次变化的时间和原网段。
-- 日志中的 API 地址会隐藏账号 ID。
+只调用 Global API，不调用 ChinaFetch API。
 
 ## 注意
 
-ECS 默认地址是**账号级**的：多台设备共用一个账号时，以最后一次同步为准。几台设备长期处在不同网络时，定时同步会让地址在它们之间来回切换，可以把其中一台的 `interval_minutes` 调大。
+- 不要同时使用直连调用 API 的同步任务，否则会把家庭网段写回去。
+- 多台设备都启用且主力节点不同时，会轮流改写默认覆盖地址，建议只在一台设备上启用。
 
-## 版本固定
-
-模块中的脚本地址指向固定提交，脚本更新不会自动改变已安装模块的行为。修改脚本后，需要把模块中四处 `script-path` 更新为新提交的地址，再在 Surge 里更新模块。
+旧版「xns ECS 自动同步」（直连同步本机出口）已停用，历史版本见提交记录。
